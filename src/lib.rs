@@ -17,6 +17,9 @@ use std::path::*;
 
 /// Construct a relative path from a provided base directory path to the provided path.
 ///
+/// Parent components in the base are interpreted lexically. This function does not
+/// consult the filesystem, so it cannot account for symbolic links.
+///
 /// ```rust
 /// use pathdiff::diff_paths;
 /// use std::path::*;
@@ -55,48 +58,70 @@ where
             None
         }
     } else {
-        let mut ita = path.components();
-        let mut itb = base.components();
-        let mut comps: Vec<Component> = vec![];
+        let mut target = path.components().peekable();
+        let mut source = base.components().peekable();
+        let mut shared = 0;
 
-        // ./foo and foo are the same
-        if let Some(Component::CurDir) = ita.clone().next() {
-            ita.next();
+        if target.peek() == Some(&Component::CurDir) {
+            target.next();
         }
-        if let Some(Component::CurDir) = itb.clone().next() {
-            itb.next();
+        if source.peek() == Some(&Component::CurDir) {
+            source.next();
+            shared += 1;
+        }
+        while target.peek().is_some() && target.peek() == source.peek() {
+            target.next();
+            source.next();
+            shared += 1;
         }
 
-        loop {
-            match (ita.next(), itb.next()) {
-                (None, None) => break,
-                (Some(a), None) => {
-                    comps.push(a);
-                    comps.extend(ita.by_ref());
-                    break;
-                }
-                (None, _) => comps.push(Component::ParentDir),
-                (Some(a), Some(b)) if comps.is_empty() && a == b => (),
-                (Some(a), Some(b)) if b == Component::CurDir => comps.push(a),
-                (Some(_), Some(b)) if b == Component::ParentDir => return None,
-                (Some(a), Some(_)) => {
-                    comps.push(Component::ParentDir);
-                    for _ in itb {
-                        comps.push(Component::ParentDir);
-                    }
-                    comps.push(a);
-                    comps.extend(ita.by_ref());
-                    break;
-                }
+        // In the unshared base, a parent cancels a preceding directory instead
+        // of adding another level to climb. Surplus parents cross the fork.
+        let (mut up, mut crossed) = (0usize, 0usize);
+        for part in source {
+            match part {
+                Component::ParentDir if up > 0 => up -= 1,
+                Component::ParentDir => crossed += 1,
+                _ => up += 1,
             }
         }
-        Some(comps.iter().map(|c| c.as_os_str()).collect())
+
+        let mut result = PathBuf::new();
+        for _ in 0..up {
+            result.push("..");
+        }
+        if crossed != 0 {
+            // Re-enter the part of the shared prefix that the base climbed out
+            // of. Keep target components after the fork exactly as supplied.
+            let mut prefix = Vec::new();
+            for part in base.components().take(shared) {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir if matches!(prefix.last(), Some(Component::Normal(_))) => {
+                        prefix.pop();
+                    }
+                    Component::ParentDir if prefix.last() == Some(&Component::RootDir) => {}
+                    part => prefix.push(part),
+                }
+            }
+            let mut tail = prefix.len();
+            for _ in 0..crossed {
+                match prefix[..tail].last() {
+                    Some(Component::Normal(_)) => tail -= 1,
+                    Some(Component::RootDir) => break,
+                    _ => return None,
+                }
+            }
+            result.extend(prefix[tail..].iter().map(|part| part.as_os_str()));
+        }
+        result.extend(target.map(|part| part.as_os_str()));
+        Some(result)
     }
 }
 
 #[cfg(feature = "camino")]
 mod utf8_paths {
-    use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+    use camino::{Utf8Path, Utf8PathBuf};
 
     /// Construct a relative UTF-8 path from a provided base directory path to the provided path.
     ///
@@ -132,53 +157,9 @@ mod utf8_paths {
         P: AsRef<Utf8Path>,
         B: AsRef<Utf8Path>,
     {
-        let path = path.as_ref();
-        let base = base.as_ref();
-
-        if path.is_absolute() != base.is_absolute() {
-            if path.is_absolute() {
-                Some(Utf8PathBuf::from(path))
-            } else {
-                None
-            }
-        } else {
-            let mut ita = path.components();
-            let mut itb = base.components();
-            let mut comps: Vec<Utf8Component> = vec![];
-
-            // ./foo and foo are the same
-            if let Some(Utf8Component::CurDir) = ita.clone().next() {
-                ita.next();
-            }
-            if let Some(Utf8Component::CurDir) = itb.clone().next() {
-                itb.next();
-            }
-
-            loop {
-                match (ita.next(), itb.next()) {
-                    (None, None) => break,
-                    (Some(a), None) => {
-                        comps.push(a);
-                        comps.extend(ita.by_ref());
-                        break;
-                    }
-                    (None, _) => comps.push(Utf8Component::ParentDir),
-                    (Some(a), Some(b)) if comps.is_empty() && a == b => (),
-                    (Some(a), Some(b)) if b == Utf8Component::CurDir => comps.push(a),
-                    (Some(_), Some(b)) if b == Utf8Component::ParentDir => return None,
-                    (Some(a), Some(_)) => {
-                        comps.push(Utf8Component::ParentDir);
-                        for _ in itb {
-                            comps.push(Utf8Component::ParentDir);
-                        }
-                        comps.push(a);
-                        comps.extend(ita.by_ref());
-                        break;
-                    }
-                }
-            }
-            Some(comps.iter().map(|c| c.as_str()).collect())
-        }
+        let diff = super::diff_paths(path.as_ref().as_std_path(), base.as_ref().as_std_path())?;
+        // All components come from UTF-8 paths or the literal "..".
+        Utf8PathBuf::from_path_buf(diff).ok()
     }
 }
 
@@ -258,6 +239,29 @@ mod tests {
         assert_diff_paths("foo/bar/baz", "foo/", Some("bar/baz"));
         assert_diff_paths("foo/bar/baz", "foo/bar/", Some("baz"));
         assert_diff_paths("foo/bar/baz", "foo/bar/baz", Some(""));
+    }
+
+    #[test]
+    fn test_base_with_parent_directory() {
+        assert_diff_paths(
+            "some/path",
+            "some/foo/bar/../baz/path",
+            Some("../../../path"),
+        );
+        assert_diff_paths("some/path", "some/path/sub/..", Some(""));
+        assert_diff_paths("some/path", "some/sub/../../other", Some("../some/path"));
+        assert_diff_paths("some/path", "sub/../../other", None);
+        assert_diff_paths("../a", "../b/c/..", Some("../a"));
+        assert_diff_paths("a/x/../target", "a/b/../c", Some("../x/../target"));
+        assert_diff_paths("a/b/../x", "a/b/../../y", Some("../a/x"));
+        assert_diff_paths("", "../base", None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parents_at_root() {
+        assert_diff_paths("/a/x", "/a/../../../b", Some("../a/x"));
+        assert_diff_paths("/x", "/../b", Some("../x"));
     }
 
     #[test]
