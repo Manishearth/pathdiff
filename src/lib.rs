@@ -17,8 +17,8 @@ use std::path::*;
 
 /// Construct a relative path from a provided base directory path to the provided path.
 ///
-/// Parent components in the base are interpreted lexically. This function does not
-/// consult the filesystem, so it cannot account for symbolic links.
+/// The paths are compared lexically: `.` and `..` are resolved without consulting
+/// the filesystem, so the result does not account for symbolic links.
 ///
 /// ```rust
 /// use pathdiff::diff_paths;
@@ -52,71 +52,83 @@ where
     let base = base.as_ref();
 
     if path.is_absolute() != base.is_absolute() {
-        if path.is_absolute() {
-            Some(PathBuf::from(path))
+        return if path.is_absolute() {
+            Some(path.to_path_buf())
         } else {
             None
-        }
-    } else {
-        let mut target = path.components().peekable();
-        let mut source = base.components().peekable();
-        let mut shared = 0;
-
-        if target.peek() == Some(&Component::CurDir) {
-            target.next();
-        }
-        if source.peek() == Some(&Component::CurDir) {
-            source.next();
-            shared += 1;
-        }
-        while target.peek().is_some() && target.peek() == source.peek() {
-            target.next();
-            source.next();
-            shared += 1;
-        }
-
-        // In the unshared base, a parent cancels a preceding directory instead
-        // of adding another level to climb. Surplus parents cross the fork.
-        let (mut up, mut crossed) = (0usize, 0usize);
-        for part in source {
-            match part {
-                Component::ParentDir if up > 0 => up -= 1,
-                Component::ParentDir => crossed += 1,
-                _ => up += 1,
-            }
-        }
-
-        let mut result = PathBuf::new();
-        for _ in 0..up {
-            result.push("..");
-        }
-        if crossed != 0 {
-            // Re-enter the part of the shared prefix that the base climbed out
-            // of. Keep target components after the fork exactly as supplied.
-            let mut prefix = Vec::new();
-            for part in base.components().take(shared) {
-                match part {
-                    Component::CurDir => {}
-                    Component::ParentDir if matches!(prefix.last(), Some(Component::Normal(_))) => {
-                        prefix.pop();
-                    }
-                    Component::ParentDir if prefix.last() == Some(&Component::RootDir) => {}
-                    part => prefix.push(part),
-                }
-            }
-            let mut tail = prefix.len();
-            for _ in 0..crossed {
-                match prefix[..tail].last() {
-                    Some(Component::Normal(_)) => tail -= 1,
-                    Some(Component::RootDir) => break,
-                    _ => return None,
-                }
-            }
-            result.extend(prefix[tail..].iter().map(|part| part.as_os_str()));
-        }
-        result.extend(target.map(|part| part.as_os_str()));
-        Some(result)
+        };
     }
+
+    let target = normalized_components(path);
+    let source = normalized_components(base);
+    let common = target
+        .iter()
+        .zip(&source)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let target = &target[common..];
+    let source = &source[common..];
+
+    // A target on another drive, or one rooted independently of the base,
+    // must supply its own anchor rather than climb out of the base.
+    if matches!(
+        target.first(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        return Some(path.to_path_buf());
+    }
+
+    let mut result = PathBuf::new();
+    for part in source {
+        // We cannot name an unknown directory that an unmatched `..` left,
+        // or climb past a Windows prefix or root to reach an unanchored target.
+        if !matches!(part, Component::Normal(_)) {
+            return None;
+        }
+        result.push("..");
+    }
+    for &part in target {
+        #[cfg(windows)]
+        if let Component::Normal(name) = part {
+            if !Path::new(name).components().eq(Some(part)) {
+                // A normal name like "x:stream" must not become a drive prefix.
+                let mut escaped = std::ffi::OsString::from(r".\");
+                escaped.push(name);
+                if !Path::new(&escaped).components().skip(1).eq(Some(part)) {
+                    // A literal slash in a verbatim name cannot be expressed in
+                    // an ordinary relative path. Keep the original prefix.
+                    return Some(path.to_path_buf());
+                }
+                result.push(escaped);
+                continue;
+            }
+        }
+        result.push(part.as_os_str());
+    }
+    Some(result)
+}
+
+fn normalized_components(path: &Path) -> Vec<Component<'_>> {
+    let mut parts = path.components().peekable();
+    let mut normalized = Vec::new();
+    if let Some(Component::Prefix(_)) = parts.peek() {
+        normalized.extend(parts.next());
+    }
+    // Include implicit roots (such as a Windows share without a trailing slash).
+    if path.has_root() {
+        normalized.push(Component::RootDir);
+    }
+    for part in parts {
+        match part {
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir if matches!(normalized.last(), Some(Component::Normal(_))) => {
+                normalized.pop();
+            }
+            Component::ParentDir if normalized.last() == Some(&Component::RootDir) => {}
+            part => normalized.push(part),
+        }
+    }
+    normalized
 }
 
 #[cfg(feature = "camino")]
@@ -124,6 +136,9 @@ mod utf8_paths {
     use camino::{Utf8Path, Utf8PathBuf};
 
     /// Construct a relative UTF-8 path from a provided base directory path to the provided path.
+    ///
+    /// The paths are compared lexically: `.` and `..` are resolved without consulting
+    /// the filesystem, so the result does not account for symbolic links.
     ///
     /// Requires the `camino` feature.
     ///
@@ -252,9 +267,21 @@ mod tests {
         assert_diff_paths("some/path", "some/sub/../../other", Some("../some/path"));
         assert_diff_paths("some/path", "sub/../../other", None);
         assert_diff_paths("../a", "../b/c/..", Some("../a"));
-        assert_diff_paths("a/x/../target", "a/b/../c", Some("../x/../target"));
+        assert_diff_paths("a/x/../target", "a/b/../c", Some("../target"));
         assert_diff_paths("a/b/../x", "a/b/../../y", Some("../a/x"));
         assert_diff_paths("", "../base", None);
+    }
+
+    #[test]
+    fn test_normalize_before_finding_common_prefix() {
+        assert_diff_paths("../a", "b/../..", Some("a"));
+        assert_diff_paths("../a", "b/../../a", Some(""));
+        assert_diff_paths("../../a", "../b/../..", Some("a"));
+        assert_diff_paths("some/path", "some/foo/../path", Some(""));
+        assert_diff_paths("a/b/c/d", "a/x/../b/c/e", Some("../d"));
+        assert_diff_paths("a/b/..", "a/b/..", Some(""));
+        assert_diff_paths("../x", "a/../../..", None);
+        assert_diff_paths("/a", "/../a", Some(""));
     }
 
     #[cfg(unix)]
@@ -262,6 +289,23 @@ mod tests {
     fn test_parents_at_root() {
         assert_diff_paths("/a/x", "/a/../../../b", Some("../a/x"));
         assert_diff_paths("/x", "/../b", Some("../x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_anchors() {
+        assert_diff_paths(r"C:\a", r"C:\..\..\a", Some(""));
+        assert_diff_paths(r"C:\foo", r"D:\..\..\..\bar", Some(r"C:\foo"));
+        assert_diff_paths("a", r"\..", None);
+        assert_diff_paths(r"C:..\a", r"C:b\..\..", Some("a"));
+        assert_diff_paths(r"C:a", r"C:..", None);
+        assert_diff_paths(r"C:a", r"C:\dir", None);
+        assert_diff_paths(r"C:a", r"D:b", Some(r"C:a"));
+        assert_diff_paths(r"dir\x:stream", r"dir", Some(r".\x:stream"));
+        assert_diff_paths(r"dir\x:stream", r"dir\child", Some(r"..\x:stream"));
+        assert_diff_paths(r"\\?\C:\a\x/y", r"\\?\C:\a\b", Some(r"\\?\C:\a\x/y"));
+        assert_diff_paths(r"\\?\C:\a\target", r"\\?\C:\a\.\b", Some(r"..\target"));
+        assert_diff_paths(r"\\server\share\a", r"\\server\share\..", Some("a"));
     }
 
     #[test]
